@@ -1497,11 +1497,16 @@ static verdict ttp46_udp(struct xlation *state)
 
 	/* Header.checksum */
 	if (udp_in->check == 0) {
-		if (can_compute_csum(state))
-			goto partial;
-
-		return drop_icmp(state, JSTAT46_FRAGMENTED_ZERO_CSUM,
-				ICMPERR_FILTER, 0);
+		if (!can_compute_csum(state))
+			return drop_icmp(state, JSTAT46_FRAGMENTED_ZERO_CSUM,
+					ICMPERR_FILTER, 0);
+		/*
+		 * The partial checksum only covers the first skb. If Jool
+		 * fragmented the packet, compute it over all fragments.
+		 */
+		if (out->skb->next)
+			goto full;
+		goto partial;
 
 	} else if (in->skb->ip_summed != CHECKSUM_PARTIAL) {
 		memcpy(&udp_copy, udp_in, sizeof(*udp_in));
@@ -1514,13 +1519,20 @@ static verdict ttp46_udp(struct xlation *state)
 				sizeof(*udp_out));
 
 	} else if (out->skb->next) {
-		udp_out->check = 0;
-		udp_out->check = skb_list_csum(out->skb, NEXTHDR_UDP);
+		goto full;
 
 	} else {
 		goto partial;
 	}
 
+	return VERDICT_CONTINUE;
+
+full:
+	udp_out->check = 0;
+	udp_out->check = skb_list_csum(out->skb, NEXTHDR_UDP);
+	/* RFC 8200#8.1: a computed zero UDP checksum is sent as 0xffff. */
+	if (udp_out->check == 0)
+		udp_out->check = CSUM_MANGLED_0;
 	return VERDICT_CONTINUE;
 
 partial:
