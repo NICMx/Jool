@@ -94,6 +94,7 @@ int globals_init(struct jool_globals *config, xlator_type type,
 		config->nat64.src_icmp6errs_better = DEFAULT_SRC_ICMP6ERRS_BETTER;
 		config->nat64.f_args = DEFAULT_F_ARGS;
 		config->nat64.handle_rst_during_fin_rcv = DEFAULT_HANDLE_FIN_RCV_RST;
+		config->nat64.tcp_est_after_handshake = DEFAULT_TCP_EST_AFTER_HANDSHAKE;
 
 		config->nat64.bib.ttl.tcp_est = 1000 * TCP_EST;
 		config->nat64.bib.ttl.tcp_trans = 1000 * TCP_TRANS;

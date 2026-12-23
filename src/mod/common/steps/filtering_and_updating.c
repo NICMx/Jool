@@ -195,6 +195,55 @@ static verdict ipv4_simple(struct xlation *state)
 }
 
 /**
+ * Timer for sessions whose endpoints have both sent a SYN, but whose TCP
+ * handshake is still in progress.
+ *
+ * RFC 6146 requires the established timer. tcp-est-after-handshake sticks to
+ * the transitory timer instead, until the first ACK or data packet.
+ * (See refresh_fate().)
+ */
+static enum session_fate handshake_fate(struct xlation *state)
+{
+	return state->jool.globals.nat64.tcp_est_after_handshake
+			? FATE_TIMER_TRANS
+			: FATE_TIMER_EST;
+}
+
+/**
+ * Timer for sessions which just became ESTABLISHED because both endpoints have
+ * sent a SYN.
+ */
+static enum session_fate second_syn_fate(struct xlation *state)
+{
+	/*
+	 * A SYN without ACK is a Simultaneous Open. That handshake can finish
+	 * without a final ACK, so do not wait for one; use the established
+	 * timer unconditionally.
+	 */
+	return pkt_tcp_hdr(&state->in)->ack
+			? handshake_fate(state)
+			: FATE_TIMER_EST;
+}
+
+/**
+ * Timer for packets which do not change the state of the session.
+ *
+ * If the session is on the transitory timer, its handshake might still be in
+ * progress. Only a packet without SYN, FIN and RST is assumed to finish it.
+ */
+static enum session_fate refresh_fate(struct session_entry *session,
+		struct xlation *state)
+{
+	struct tcphdr *hdr = pkt_tcp_hdr(&state->in);
+
+	if (session->timer_type == SESSION_TIMER_TRANS
+			&& (hdr->syn || hdr->fin || hdr->rst))
+		return handshake_fate(state);
+
+	return FATE_TIMER_EST;
+}
+
+/**
  * Filtering and updating during the V4 INIT state of the TCP state machine.
  * Part of RFC 6146 section 3.5.2.2.
  */
@@ -210,7 +259,7 @@ static enum session_fate tcp_v4_init_state(struct session_entry *session,
 				log_debug(state, "Simultaneous Open!");
 			session->state = ESTABLISHED;
 			session->has_stored = false;
-			return FATE_TIMER_EST;
+			return second_syn_fate(state);
 		}
 		break;
 
@@ -292,7 +341,7 @@ static enum session_fate tcp_v6_init_state(struct session_entry *session,
 		switch (pkt_l3_proto(pkt)) {
 		case L3PROTO_IPV4:
 			session->state = ESTABLISHED;
-			return FATE_TIMER_EST;
+			return second_syn_fate(state);
 		case L3PROTO_IPV6:
 			return FATE_TIMER_TRANS;
 		}
@@ -326,7 +375,7 @@ static enum session_fate tcp_established_state(struct session_entry *session,
 		return FATE_TIMER_TRANS;
 	}
 
-	return FATE_TIMER_EST;
+	return refresh_fate(session, state);
 }
 
 static bool handle_rst_during_fin_rcv(struct xlation *state)
@@ -354,7 +403,7 @@ static enum session_fate tcp_v4_fin_rcv_state(struct session_entry *session,
 		return FATE_TIMER_TRANS;
 	}
 
-	return FATE_TIMER_EST;
+	return refresh_fate(session, state);
 }
 
 /**
@@ -377,7 +426,7 @@ static enum session_fate tcp_v6_fin_rcv_state(struct session_entry *session,
 		return FATE_TIMER_TRANS;
 	}
 
-	return FATE_TIMER_EST;
+	return refresh_fate(session, state);
 }
 
 /**
@@ -401,7 +450,15 @@ static enum session_fate tcp_trans_state(struct session_entry *session,
 
 	if (!pkt_tcp_hdr(pkt)->rst) {
 		session->state = ESTABLISHED;
-		return FATE_TIMER_EST;
+		/*
+		 * A SYN starts a new connection or retries a failing one.
+		 * (If it is a Simultaneous Open, tcp-est-after-handshake
+		 * applies anyway. It cannot be recognized, because the session
+		 * does not store who sent the first SYN.)
+		 */
+		return pkt_tcp_hdr(pkt)->syn
+				? handshake_fate(state)
+				: FATE_TIMER_EST;
 	}
 
 	return FATE_PRESERVE;

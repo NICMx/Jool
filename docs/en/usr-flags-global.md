@@ -41,6 +41,7 @@ title: global Mode
 	16. [`rfc6791v6-prefix`](#rfc6791v6-prefix)
 	21. [`f-args`](#f-args)
 	22. [`handle-rst-during-fin-rcv`](#handle-rst-during-fin-rcv)
+	22. [`tcp-est-after-handshake`](#tcp-est-after-handshake)
 	23. [`ss-enabled`](#ss-enabled)
 	24. [`ss-flush-asap`](#ss-flush-asap)
 	25. [`ss-flush-deadline`](#ss-flush-deadline)
@@ -281,7 +282,7 @@ When you change this value, the lifetimes of all already existing established TC
 - Modes: Stateful NAT64 only
 - Source: [RFC 6146, derivatives of section 3.5.2](http://tools.ietf.org/html/rfc6146#section-3.5.2)
 
-When an unhealthy TCP session has been lying around inactive for this long, its entry will be removed from the database automatically. An "unhealthy" session is one in which the TCP handshake has not yet been completed, it is being (or has been) terminated by the endpoints, or is technically established but has remained inactive for `tcp-est-timeout` time.
+When an unhealthy TCP session has been lying around inactive for this long, its entry will be removed from the database automatically. An "unhealthy" session is one in which only one endpoint has sent a SYN (or, if `tcp-est-after-handshake` is enabled, the TCP handshake has not yet been completed), it is being (or has been) terminated by the endpoints, or is technically established but has remained inactive for `tcp-est-timeout` time.
 
 When you change this value, the lifetimes of all already existing transitory TCP sessions are updated.
 
@@ -612,6 +613,19 @@ The only known downside to activating `handle-rst-during-fin-rcv` is that attack
 
 - Are idle. (more than `tcp-trans-timeout` seconds between packets)
 - One endpoint has already sent a FIN.
+
+### `tcp-est-after-handshake`
+
+- Type: Boolean
+- Default: OFF
+- Modes: Stateful NAT64 only
+- Translation direction: Both
+
+RFC 6146 considers a TCP session established as soon as both endpoints have sent a SYN. So, once the SYN-ACK arrives, the session is assigned the `tcp-est-timeout` lifetime, even if the client never finishes the handshake. This keeps its pool4 transport address busy for hours. Since every connection attempt normally needs a new one, a client that fails to connect over and over (because the SYN-ACKs are being lost on their way to it, for example) can exhaust pool4.
+
+If you activate `tcp-est-after-handshake`, sessions will keep the `tcp-trans-timeout` lifetime until the first ACK or data packet after the SYNs, regardless of which side started the connection. (Simultaneous Opens are usually not affected.) This is nonstandard behavior ([RFC 6146](http://tools.ietf.org/html/rfc6146#section-3.5.2.2) states that the lifetime of established sessions must not be less than 2 hours), but should optimize pool4 utilization.
+
+Activating the flag does not shorten the lifetimes of already existing sessions.
 
 ### `ss-enabled`
 

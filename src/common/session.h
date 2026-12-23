@@ -4,8 +4,8 @@
 /** The states from the TCP state machine; RFC 6146 section 3.5.2. */
 typedef enum tcp_state {
 	/**
-	 * The handshake is complete and the sides are exchanging upper-layer
-	 * data.
+	 * SYN packets arrived from both sides, but the handshake might still be
+	 * in progress.
 	 *
 	 * This is the zero one so UDP and ICMP can unset the state field if
 	 * they want without fear of this looking weird.

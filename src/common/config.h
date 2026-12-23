@@ -255,6 +255,12 @@ enum joolnl_attr_global {
 	JNLAG_JOOLD_MAX_PAYLOAD,
 	JNLAG_JOOLD_MAX_SESSIONS_PER_PACKET,
 
+	/*
+	 * NAT64 again. 4.1.x clients and modules can be mixed, so new IDs need
+	 * to be added here to prevent the old ones from changing.
+	 */
+	JNLAG_TCP_EST_AFTER_HANDSHAKE,
+
 	/* Needs to be last */
 	JNLAG_COUNT,
 #define JNLAG_MAX (JNLAG_COUNT - 1)
@@ -572,6 +578,13 @@ struct jool_globals {
 			 * https://github.com/NICMx/Jool/issues/212
 			 */
 			bool handle_rst_during_fin_rcv;
+			/**
+			 * Keep using the transitory timer until the TCP
+			 * handshake finishes?
+			 * Otherwise sessions switch to the established timer
+			 * once the SYN-ACK arrives, as RFC 6146 requires.
+			 */
+			bool tcp_est_after_handshake;
 
 			struct bib_config bib;
 			struct joold_config joold;
