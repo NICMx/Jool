@@ -524,6 +524,368 @@ static bool test_tcp(void)
 	return success;
 }
 
+#define T_EST SESSION_TIMER_EST
+#define T_TRANS SESSION_TIMER_TRANS
+
+/** A packet, and what the session is expected to look like after it. */
+struct tcp_step {
+	l3_protocol src;
+	u8 flags; /* TCPHDR_* */
+	tcp_state state;
+	/* With tcp-est-after-handshake disabled, and enabled. */
+	session_timer_type timer[2];
+};
+
+/** Allows IPv4 nodes to start connections towards 1::2#1212. */
+static bool add_static_bib(void)
+{
+	struct bib_entry bib = { .l4_proto = L4PROTO_TCP, .is_static = true };
+
+	if (str_to_addr6("1::2", &bib.addr6.l3))
+		return false;
+	bib.addr6.l4 = 1212;
+	if (str_to_addr4("192.0.2.128", &bib.addr4.l3))
+		return false;
+	bib.addr4.l4 = 1024;
+
+	return !bib_add_static(&jool, &bib);
+}
+
+/** The packets have no payload, like the ones from an actual handshake. */
+static int create_empty_tcp_packet(struct sk_buff **skb,
+		struct tcp_step const *step)
+{
+	struct tcphdr *hdr;
+	int error;
+
+	error = (step->src == L3PROTO_IPV6)
+			? create_skb6_tcp("1::2", 1212, "3::4", 3434,
+					0, 32, skb)
+			: create_skb4_tcp("0.0.0.4", 3434, "192.0.2.128", 1024,
+					0, 32, skb);
+	if (error)
+		return error;
+
+	hdr = tcp_hdr(*skb);
+	hdr->syn = !!(step->flags & TCPHDR_SYN);
+	hdr->ack = !!(step->flags & TCPHDR_ACK);
+	hdr->rst = !!(step->flags & TCPHDR_RST);
+	hdr->fin = !!(step->flags & TCPHDR_FIN);
+
+	return 0;
+}
+
+static bool __run_tcp_steps(struct tcp_step const *steps, unsigned int count,
+		bool est_after_handshake)
+{
+	struct xlation state = { .jool = jool };
+	struct tcp_step const *step;
+	session_timer_type timer;
+	struct sk_buff *skb;
+	verdict result = VERDICT_DROP;
+	unsigned int i;
+	bool ok;
+	bool success = true;
+
+	state.jool.globals.nat64.tcp_est_after_handshake = est_after_handshake;
+
+	if (steps[0].src == L3PROTO_IPV4 && !add_static_bib())
+		return false;
+
+	for (i = 0; i < count; i++) {
+		step = &steps[i];
+		timer = step->timer[est_after_handshake];
+
+		if (create_empty_tcp_packet(&skb, step))
+			return false;
+
+		switch (step->src) {
+		case L3PROTO_IPV6:
+			if (init_tuple6(&state.in.tuple, "1::2", 1212,
+					"3::4", 3434, L4PROTO_TCP))
+				return false;
+			if (pkt_init_ipv6(&state, skb))
+				return false;
+			result = ipv6_tcp(&state);
+			break;
+		case L3PROTO_IPV4:
+			if (init_tuple4(&state.in.tuple, "0.0.0.4", 3434,
+					"192.0.2.128", 1024, L4PROTO_TCP))
+				return false;
+			if (pkt_init_ipv4(&state, skb))
+				return false;
+			result = ipv4_tcp(&state);
+			break;
+		}
+
+		ok = ASSERT_VERDICT(CONTINUE, result, "Verdict");
+		ok &= assert_session_count(1, L4PROTO_TCP);
+		ok &= assert_session_exists("1::2", 1212, "3::4", 3434,
+				"192.0.2.128", 1024, "0.0.0.4", 3434,
+				L4PROTO_TCP, step->state, timer,
+				(timer == SESSION_TIMER_EST)
+						? TCP_EST : TCP_TRANS);
+		if (!ok)
+			pr_err("  At steps[%u], tcp-est-after-handshake %s\n",
+					i, est_after_handshake ? "on" : "off");
+		success &= ok;
+
+		kfree_skb(skb);
+	}
+
+	return success;
+}
+
+/**
+ * Sends the packets of a single connection (1::2#1212 <-> 0.0.0.4#3434) through
+ * the TCP state machine, and validates the session after each one of them.
+ * Does this twice: With tcp-est-after-handshake disabled, then enabled.
+ */
+static bool run_tcp_steps(struct tcp_step const *steps, unsigned int count)
+{
+	bool success;
+
+	success = __run_tcp_steps(steps, count, false);
+	bib_flush(&jool);
+	success &= __run_tcp_steps(steps, count, true);
+
+	return success;
+}
+
+static bool test_tcp_handshake_v6(void)
+{
+	/* Packet, state, timers: { flag off, flag on } */
+	static struct tcp_step const steps[] = {
+		/* First SYN */
+		{ L3PROTO_IPV6, TCPHDR_SYN,
+				V6_INIT, { T_TRANS, T_TRANS } },
+		/*
+		 * The SYN-ACK does not finish the handshake...
+		 * Flag off: 2 hours, even if the client never answers.
+		 */
+		{ L3PROTO_IPV4, TCPHDR_SYN | TCPHDR_ACK,
+				ESTABLISHED, { T_EST, T_TRANS } },
+		/*
+		 * ...and neither do retransmissions...
+		 * Flag off: Each one restarts the 2 hours.
+		 */
+		{ L3PROTO_IPV6, TCPHDR_SYN,
+				ESTABLISHED, { T_EST, T_TRANS } },
+		{ L3PROTO_IPV4, TCPHDR_SYN | TCPHDR_ACK,
+				ESTABLISHED, { T_EST, T_TRANS } },
+		/* ...but the client's ACK does. */
+		{ L3PROTO_IPV6, TCPHDR_ACK,
+				ESTABLISHED, { T_EST, T_EST } },
+		/* A late SYN-ACK does not restart it. */
+		{ L3PROTO_IPV4, TCPHDR_SYN | TCPHDR_ACK,
+				ESTABLISHED, { T_EST, T_EST } },
+		/* A new connection reuses the dying session. */
+		{ L3PROTO_IPV6, TCPHDR_RST,
+				TRANS, { T_TRANS, T_TRANS } },
+		{ L3PROTO_IPV6, TCPHDR_SYN,
+				ESTABLISHED, { T_EST, T_TRANS } },
+		{ L3PROTO_IPV4, TCPHDR_SYN | TCPHDR_ACK,
+				ESTABLISHED, { T_EST, T_TRANS } },
+		{ L3PROTO_IPV6, TCPHDR_ACK,
+				ESTABLISHED, { T_EST, T_EST } },
+	};
+
+	return run_tcp_steps(steps, ARRAY_SIZE(steps));
+}
+
+static bool test_tcp_handshake_v4(void)
+{
+	/* Packet, state, timers: { flag off, flag on } */
+	static struct tcp_step const steps[] = {
+		{ L3PROTO_IPV4, TCPHDR_SYN,
+				V4_INIT, { T_TRANS, T_TRANS } },
+		{ L3PROTO_IPV6, TCPHDR_SYN | TCPHDR_ACK,
+				ESTABLISHED, { T_EST, T_TRANS } },
+		{ L3PROTO_IPV6, TCPHDR_SYN | TCPHDR_ACK,
+				ESTABLISHED, { T_EST, T_TRANS } },
+		{ L3PROTO_IPV4, TCPHDR_ACK,
+				ESTABLISHED, { T_EST, T_EST } },
+	};
+
+	return run_tcp_steps(steps, ARRAY_SIZE(steps));
+}
+
+/** The server closes the connection before the handshake finishes. */
+static bool test_tcp_handshake_fin_v6(void)
+{
+	/* Packet, state, timers: { flag off, flag on } */
+	static struct tcp_step const steps[] = {
+		{ L3PROTO_IPV6, TCPHDR_SYN,
+				V6_INIT, { T_TRANS, T_TRANS } },
+		{ L3PROTO_IPV4, TCPHDR_SYN | TCPHDR_ACK,
+				ESTABLISHED, { T_EST, T_TRANS } },
+		/* Flag off: Still 2 hours, though the server has closed. */
+		{ L3PROTO_IPV4, TCPHDR_FIN | TCPHDR_ACK,
+				V4_FIN_RCV, { T_EST, T_TRANS } },
+		/*
+		 * Retransmissions and RSTs do not finish the handshake...
+		 * Flag off: Each one restarts the 2 hours, even the RST.
+		 */
+		{ L3PROTO_IPV4, TCPHDR_FIN | TCPHDR_ACK,
+				V4_FIN_RCV, { T_EST, T_TRANS } },
+		{ L3PROTO_IPV4, TCPHDR_SYN | TCPHDR_ACK,
+				V4_FIN_RCV, { T_EST, T_TRANS } },
+		{ L3PROTO_IPV4, TCPHDR_RST,
+				V4_FIN_RCV, { T_EST, T_TRANS } },
+		/* ...but the client's ACK does. */
+		{ L3PROTO_IPV6, TCPHDR_ACK,
+				V4_FIN_RCV, { T_EST, T_EST } },
+		{ L3PROTO_IPV6, TCPHDR_FIN | TCPHDR_ACK,
+				V4_FIN_V6_FIN_RCV, { T_TRANS, T_TRANS } },
+	};
+
+	return run_tcp_steps(steps, ARRAY_SIZE(steps));
+}
+
+/** Same as above, except the server is on the IPv6 side. */
+static bool test_tcp_handshake_fin_v4(void)
+{
+	/* Packet, state, timers: { flag off, flag on } */
+	static struct tcp_step const steps[] = {
+		{ L3PROTO_IPV4, TCPHDR_SYN,
+				V4_INIT, { T_TRANS, T_TRANS } },
+		{ L3PROTO_IPV6, TCPHDR_SYN | TCPHDR_ACK,
+				ESTABLISHED, { T_EST, T_TRANS } },
+		{ L3PROTO_IPV6, TCPHDR_FIN | TCPHDR_ACK,
+				V6_FIN_RCV, { T_EST, T_TRANS } },
+		{ L3PROTO_IPV6, TCPHDR_FIN | TCPHDR_ACK,
+				V6_FIN_RCV, { T_EST, T_TRANS } },
+		{ L3PROTO_IPV6, TCPHDR_SYN | TCPHDR_ACK,
+				V6_FIN_RCV, { T_EST, T_TRANS } },
+		{ L3PROTO_IPV6, TCPHDR_RST,
+				V6_FIN_RCV, { T_EST, T_TRANS } },
+		{ L3PROTO_IPV4, TCPHDR_ACK,
+				V6_FIN_RCV, { T_EST, T_EST } },
+		{ L3PROTO_IPV4, TCPHDR_FIN | TCPHDR_ACK,
+				V4_FIN_V6_FIN_RCV, { T_TRANS, T_TRANS } },
+	};
+
+	return run_tcp_steps(steps, ARRAY_SIZE(steps));
+}
+
+/** The server gives up, but the client does not receive its RST. */
+static bool test_tcp_handshake_rst(void)
+{
+	/* Packet, state, timers: { flag off, flag on } */
+	static struct tcp_step const steps[] = {
+		{ L3PROTO_IPV6, TCPHDR_SYN,
+				V6_INIT, { T_TRANS, T_TRANS } },
+		{ L3PROTO_IPV4, TCPHDR_SYN | TCPHDR_ACK,
+				ESTABLISHED, { T_EST, T_TRANS } },
+		{ L3PROTO_IPV4, TCPHDR_RST,
+				TRANS, { T_TRANS, T_TRANS } },
+		/*
+		 * The client retries.
+		 * Flag off: 2 hours for one SYN, though the server gave up.
+		 */
+		{ L3PROTO_IPV6, TCPHDR_SYN,
+				ESTABLISHED, { T_EST, T_TRANS } },
+	};
+
+	return run_tcp_steps(steps, ARRAY_SIZE(steps));
+}
+
+/** Combines tcp-est-after-handshake with handle-rst-during-fin-rcv. */
+static bool test_tcp_rst_during_fin_rcv(void)
+{
+	/* Packet, state, timers: { flag off, flag on } */
+	static struct tcp_step const steps[] = {
+		{ L3PROTO_IPV6, TCPHDR_SYN,
+				V6_INIT, { T_TRANS, T_TRANS } },
+		{ L3PROTO_IPV4, TCPHDR_SYN | TCPHDR_ACK,
+				ESTABLISHED, { T_EST, T_TRANS } },
+		{ L3PROTO_IPV6, TCPHDR_ACK,
+				ESTABLISHED, { T_EST, T_EST } },
+		{ L3PROTO_IPV4, TCPHDR_FIN | TCPHDR_ACK,
+				V4_FIN_RCV, { T_EST, T_EST } },
+		/* This is handle-rst-during-fin-rcv's doing. */
+		{ L3PROTO_IPV4, TCPHDR_RST,
+				V4_FIN_RCV, { T_TRANS, T_TRANS } },
+		/* Flag off: The retransmission brings the 2 hours back. */
+		{ L3PROTO_IPV4, TCPHDR_FIN | TCPHDR_ACK,
+				V4_FIN_RCV, { T_EST, T_TRANS } },
+		/* The connection turns out to be alive. */
+		{ L3PROTO_IPV6, TCPHDR_ACK,
+				V4_FIN_RCV, { T_EST, T_EST } },
+	};
+
+	jool.globals.nat64.handle_rst_during_fin_rcv = true;
+	return run_tcp_steps(steps, ARRAY_SIZE(steps));
+}
+
+/**
+ * Starts a handshake which never finishes, then pretends that the transitory
+ * timeout has passed.
+ */
+static bool expire_handshake(bool est_after_handshake, int expected_count)
+{
+	/* Packet, state, timers: { flag off, flag on } */
+	static struct tcp_step const steps[] = {
+		{ L3PROTO_IPV6, TCPHDR_SYN,
+				V6_INIT, { T_TRANS, T_TRANS } },
+		{ L3PROTO_IPV4, TCPHDR_SYN | TCPHDR_ACK,
+				ESTABLISHED, { T_EST, T_TRANS } },
+	};
+	__u32 timeout = jool.globals.nat64.bib.ttl.tcp_trans;
+	bool success;
+
+	success = __run_tcp_steps(steps, ARRAY_SIZE(steps),
+			est_after_handshake);
+
+	jool.globals.nat64.bib.ttl.tcp_trans = 0;
+	bib_clean(&jool);
+	jool.globals.nat64.bib.ttl.tcp_trans = timeout;
+
+	success &= assert_session_count(expected_count, L4PROTO_TCP);
+	success &= assert_bib_count(expected_count, L4PROTO_TCP);
+
+	return success;
+}
+
+static bool test_tcp_handshake_expiration(void)
+{
+	bool success;
+
+	/* Flag off: The session survives, and keeps its pool4 port busy. */
+	success = expire_handshake(false, 1);
+	bib_flush(&jool);
+	/* Flag on: Both are gone. */
+	success &= expire_handshake(true, 0);
+
+	return success;
+}
+
+static bool test_tcp_simultaneous_open_v6(void)
+{
+	/* Packet, state, timers: { flag off, flag on } */
+	static struct tcp_step const steps[] = {
+		{ L3PROTO_IPV6, TCPHDR_SYN,
+				V6_INIT, { T_TRANS, T_TRANS } },
+		{ L3PROTO_IPV4, TCPHDR_SYN,
+				ESTABLISHED, { T_EST, T_EST } },
+	};
+
+	return run_tcp_steps(steps, ARRAY_SIZE(steps));
+}
+
+static bool test_tcp_simultaneous_open_v4(void)
+{
+	/* Packet, state, timers: { flag off, flag on } */
+	static struct tcp_step const steps[] = {
+		{ L3PROTO_IPV4, TCPHDR_SYN,
+				V4_INIT, { T_TRANS, T_TRANS } },
+		{ L3PROTO_IPV6, TCPHDR_SYN,
+				ESTABLISHED, { T_EST, T_EST } },
+	};
+
+	return run_tcp_steps(steps, ARRAY_SIZE(steps));
+}
+
 static void defrag_dummy(struct net *ns)
 {
 	/* No code */
@@ -627,6 +989,15 @@ static int filtering_test_init(void)
 	test_group_test(&test, test_udp, "UDP");
 	test_group_test(&test, test_icmp, "ICMP");
 	test_group_test(&test, test_tcp, "test_tcp");
+	test_group_test(&test, test_tcp_handshake_v6, "TCP handshake, IPv6 client");
+	test_group_test(&test, test_tcp_handshake_v4, "TCP handshake, IPv4 client");
+	test_group_test(&test, test_tcp_handshake_fin_v6, "TCP handshake, early FIN, IPv6 client");
+	test_group_test(&test, test_tcp_handshake_fin_v4, "TCP handshake, early FIN, IPv4 client");
+	test_group_test(&test, test_tcp_handshake_rst, "TCP handshake, early RST");
+	test_group_test(&test, test_tcp_rst_during_fin_rcv, "FIN, RST, FIN");
+	test_group_test(&test, test_tcp_handshake_expiration, "TCP handshake, expiration");
+	test_group_test(&test, test_tcp_simultaneous_open_v6, "Simultaneous Open, IPv6 first");
+	test_group_test(&test, test_tcp_simultaneous_open_v4, "Simultaneous Open, IPv4 first");
 
 	return test_group_end(&test);
 }

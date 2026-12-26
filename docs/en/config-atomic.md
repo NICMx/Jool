@@ -165,6 +165,7 @@ Also, `pool6` is mandatory and immutable (as normal). It must be set during inst
 		"<a href="usr-flags-global.html#source-icmpv6-errors-better">source-icmpv6-errors-better</a>": true,
 		"<a href="usr-flags-global.html#f-args">f-args</a>": 11,
 		"<a href="usr-flags-global.html#handle-rst-during-fin-rcv">handle-rst-during-fin-rcv</a>": false,
+		"<a href="usr-flags-global.html#tcp-est-after-handshake">tcp-est-after-handshake</a>": false,
 		"<a href="usr-flags-global.html#tcp-est-timeout">tcp-est-timeout</a>": "2:00:00",
 		"<a href="usr-flags-global.html#tcp-trans-timeout">tcp-trans-timeout</a>": "0:04:00",
 		"<a href="usr-flags-global.html#udp-timeout">udp-timeout</a>": "0:05:00",

@@ -1010,6 +1010,13 @@ static const struct joolnl_global_meta globals_metadata[] = {
 		.doc = "Maximum number of sessions to send, per joold packet.",
 		.offset = offsetof(struct jool_globals, nat64.joold.max_sessions_per_pkt),
 		.xt = XT_NAT64,
+	}, {
+		.id = JNLAG_TCP_EST_AFTER_HANDSHAKE,
+		.name = "tcp-est-after-handshake",
+		.type = &gt_bool,
+		.doc = "Use transitory timer until the TCP handshake is complete?",
+		.offset = offsetof(struct jool_globals, nat64.tcp_est_after_handshake),
+		.xt = XT_NAT64,
 	},
 };
 
